@@ -78,6 +78,7 @@ const indexPage = `<!DOCTYPE html>
     button { padding: 8px 14px; border: 0; border-radius: 7px; cursor: pointer; font-weight: 600; margin-left: 6px; margin-top: 4px; }
     .plan { background: #7c3aed; color: #fff; }
     .gen { background: #2563eb; color: #fff; }
+    .next { background: #0891b2; color: #fff; }
     .ok { background: #16a34a; color: #fff; }
     .no { background: #dc2626; color: #fff; }
     .meta { font-size: 13px; color: #94a3b8; margin-bottom: 6px; }
@@ -121,7 +122,7 @@ const indexPage = `<!DOCTYPE html>
       var data = await res.json();
       var box = document.getElementById("tasksList");
       box.innerHTML = "";
-      data.forEach(function(t) {
+      data.forEach(function(t, idx) {
         var div = document.createElement("div");
         div.className = "card";
         var respText = t.response ? escapeHtml(t.response) : "بانتظار التوليد...";
@@ -129,6 +130,13 @@ const indexPage = `<!DOCTYPE html>
         var safeId = escapeHtml(t.id);
         var goalInfo = t.goal_id ? " | الهدف: <b>" + escapeHtml(t.goal_id) + "</b>" : "";
         var stepInfo = " | خطوة: <b>" + (t.step_order || 1) + "</b> | محاولة: <b>" + (t.attempts || 1) + "</b>";
+
+        var nextBtn = "";
+        if (t.goal_id && idx + 1 < data.length && data[idx + 1].goal_id === t.goal_id) {
+          var nextId = escapeHtml(data[idx + 1].id);
+          nextBtn = '<button class="next" onclick="runTask(\'' + nextId + '\')">تنفيذ الخطوة التالية (' + nextId + ')</button>';
+        }
+
         div.innerHTML =
           '<div class="meta">ID: <b>' + safeId + '</b>' + goalInfo + stepInfo + ' | الحالة: <b>' + escapeHtml(t.status) + '</b></div>' +
           '<div><b>المهمة:</b> ' + escapeHtml(t.prompt) + '</div>' +
@@ -136,6 +144,7 @@ const indexPage = `<!DOCTYPE html>
           '<input id="fb-' + safeId + '" value="' + fbVal + '" placeholder="ملاحظتك البشرية..." />' +
           '<button class="ok" onclick="decide(\'' + safeId + '\', true)">اعتماد</button>' +
           '<button class="gen" onclick="runTask(\'' + safeId + '\')">تنفيذ / إعادة توليد</button>' +
+          nextBtn +
           '<button class="no" onclick="decide(\'' + safeId + '\', false)">رفض وتحسين تلقائي</button>';
         box.appendChild(div);
       });
@@ -273,17 +282,17 @@ func callGroqChat(ctx context.Context, systemPrompt, userPrompt string, maxToken
 		return "", fmt.Errorf("GROQ_API_KEY is not set")
 	}
 
-	if maxTokens <= 0 {
-		maxTokens = 450
+	if maxTokens <= 0 || maxTokens > 260 {
+		maxTokens = 240
 	}
 
 	reqBody := GroqChatRequest{
 		Model:           groqModel,
 		ReasoningFormat: "hidden",
 		MaxTokens:       maxTokens,
-		Temperature:     0.4,
+		Temperature:     0.3,
 		Messages: []GroqMessage{
-			{Role: "system", Content: systemPrompt},
+			{Role: "system", Content: systemPrompt + " أجب بإيجاز شديد في نقاط قصيرة جداً دون حشو أو جداول."},
 			{Role: "user", Content: userPrompt},
 		},
 	}
@@ -332,7 +341,7 @@ func buildGoalContext(ctx context.Context, goalID string, currentStep int) strin
 		FROM tasks
 		WHERE goal_id = $1 AND step_order < $2 AND status = 'approved' AND response <> ''
 		ORDER BY step_order DESC
-		LIMIT 2
+		LIMIT 1
 	`, goalID, currentStep)
 	if err != nil {
 		return ""
@@ -346,10 +355,7 @@ func buildGoalContext(ctx context.Context, goalID string, currentStep int) strin
 		if err := rows.Scan(&order, &stepResponse); err != nil {
 			continue
 		}
-		items = append(items, fmt.Sprintf("- خطوة %d: %s", order, truncateRunes(stepResponse, 220)))
-	}
-	for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
-		items[i], items[j] = items[j], items[i]
+		items = append(items, fmt.Sprintf("- خطوة %d: %s", order, truncateRunes(stepResponse, 140)))
 	}
 	return strings.Join(items, "\n")
 }
@@ -466,8 +472,8 @@ func planGoalHandler(w http.ResponseWriter, r *http.Request) {
 	planCtx, planCancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer planCancel()
 
-	sysPrompt := "قسّم الهدف إلى 3 خطوات قصيرة ومباشرة فقط. أعد JSON فقط بالصيغة: [{\"step_order\":1,\"title\":\"...\",\"prompt\":\"...\"}] واجعل كل prompt مختصراً في جملة واحدة."
-	rawPlan, err := callGroqChat(planCtx, sysPrompt, "الهدف: "+truncateRunes(req.Goal, 250), 350)
+	sysPrompt := "قسّم الهدف إلى 3 خطوات قصيرة جداً. أعد JSON فقط: [{\"step_order\":1,\"title\":\"...\",\"prompt\":\"...\"}] واجعل كل prompt أقل من 12 كلمة."
+	rawPlan, err := callGroqChat(planCtx, sysPrompt, "الهدف: "+truncateRunes(req.Goal, 180), 220)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -476,7 +482,7 @@ func planGoalHandler(w http.ResponseWriter, r *http.Request) {
 	var steps []PlannedStep
 	if err := json.Unmarshal([]byte(extractJSONArray(rawPlan)), &steps); err != nil || len(steps) == 0 {
 		steps = []PlannedStep{
-			{StepOrder: 1, Title: "تنفيذ الهدف", Prompt: truncateRunes(req.Goal, 220)},
+			{StepOrder: 1, Title: "تنفيذ الهدف", Prompt: truncateRunes(req.Goal, 140)},
 		}
 	}
 	if len(steps) > 3 {
@@ -493,9 +499,9 @@ func planGoalHandler(w http.ResponseWriter, r *http.Request) {
 			order = i + 1
 		}
 		taskID := fmt.Sprintf("%s-step-%d", req.GoalID, order)
-		taskPrompt := truncateRunes(s.Prompt, 240)
+		taskPrompt := truncateRunes(s.Prompt, 160)
 		if s.Title != "" && !strings.Contains(taskPrompt, s.Title) {
-			taskPrompt = truncateRunes(s.Title+": "+taskPrompt, 260)
+			taskPrompt = truncateRunes(s.Title+": "+taskPrompt, 180)
 		}
 
 		t := Task{
@@ -569,13 +575,13 @@ func generateTaskHandler(w http.ResponseWriter, r *http.Request) {
 	priorContext := buildGoalContext(dbCtx, t.GoalID, t.StepOrder)
 	finalPrompt := t.Prompt
 	if priorContext != "" {
-		finalPrompt = fmt.Sprintf("سياق سابق مختصر:\n%s\n\nالمهمة:\n%s", priorContext, t.Prompt)
+		finalPrompt = fmt.Sprintf("سياق سابق:\n%s\n\nالمهمة:\n%s", priorContext, t.Prompt)
 	}
 
 	genCtx, genCancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer genCancel()
 
-	aiReply, err := callGroqChat(genCtx, "نفّذ المهمة بدقة وإيجاز مركّز دون حشو.", finalPrompt, 450)
+	aiReply, err := callGroqChat(genCtx, "نفّذ المهمة في 3 نقاط قصيرة ومباشرة فقط.", finalPrompt, 240)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -653,17 +659,17 @@ func approveHandler(w http.ResponseWriter, r *http.Request) {
 	priorContext := buildGoalContext(ctx, current.GoalID, current.StepOrder)
 	contextBlock := ""
 	if priorContext != "" {
-		contextBlock = "سياق سابق مختصر:\n" + priorContext + "\n\n"
+		contextBlock = "سياق سابق:\n" + priorContext + "\n\n"
 	}
 
 	refinePrompt := fmt.Sprintf(
-		"%sالمهمة: %s\nالرد المرفوض: %s\nملاحظة المراجع: %s\nأعد التنفيذ بإيجاز مع معالجة الملاحظة.",
+		"%sالمهمة: %s\nالرد المرفوض: %s\nالملاحظة: %s\nأعد التنفيذ في 3 نقاط قصيرة تعالج الملاحظة.",
 		contextBlock,
 		current.Prompt,
-		truncateRunes(current.Response, 300),
-		truncateRunes(req.Feedback, 250),
+		truncateRunes(current.Response, 160),
+		truncateRunes(req.Feedback, 140),
 	)
-	newReply, err := callGroqChat(ctx, "حسّن الرد بناءً على الملاحظة بدقة واختصار.", refinePrompt, 450)
+	newReply, err := callGroqChat(ctx, "حسّن الرد بإيجاز شديد وفق الملاحظة.", refinePrompt, 240)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
