@@ -19,17 +19,17 @@ type Task struct {
 	ID           string `json:"id"`
 	Prompt       string `json:"prompt"`
 	Response     string `json:"response,omitempty"`
-	Status       string `json:"status"` // "pending", "approved", "rejected"
+	Status       string `json:"status"`
 	UserFeedback string `json:"user_feedback,omitempty"`
 }
 
 type StatusResponse struct {
-	Status   string `json:"status"`
-	Message  string `json:"message"`
-	DBReady  bool   `json:"db_ready"`
-	HasGroq  bool   `json:"has_groq"`
-	Model    string `json:"model"`
-	Tasks    int    `json:"tasks_count"`
+	Status  string `json:"status"`
+	Message string `json:"message"`
+	DBReady bool   `json:"db_ready"`
+	HasGroq bool   `json:"has_groq"`
+	Model   string `json:"model"`
+	Tasks   int    `json:"tasks_count"`
 }
 
 type GroqMessage struct {
@@ -53,6 +53,92 @@ type GroqChatResponse struct {
 }
 
 const groqModel = "qwen/qwen3.8-27b"
+
+const indexPage = `<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>لوحة HITL المترابطة</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 760px; margin: 24px auto; padding: 0 14px; background: #0f172a; color: #f8fafc; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 14px; margin-bottom: 14px; }
+    input, textarea { width: 100%; box-sizing: border-box; margin: 6px 0 10px; padding: 9px; border-radius: 7px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; }
+    button { padding: 8px 14px; border: 0; border-radius: 7px; cursor: pointer; font-weight: 600; margin-left: 6px; }
+    .gen { background: #2563eb; color: #fff; }
+    .ok { background: #16a34a; color: #fff; }
+    .no { background: #dc2626; color: #fff; }
+    .meta { font-size: 13px; color: #94a3b8; margin-bottom: 6px; }
+    pre { white-space: pre-wrap; background: #0f172a; padding: 10px; border-radius: 7px; }
+  </style>
+</head>
+<body>
+  <h2>نظام المهام والتغذية الراجعة البشرية (HITL)</h2>
+
+  <div class="card">
+    <h3>توليد مهمة جديدة عبر qwen/qwen3.8-27b</h3>
+    <input id="taskId" placeholder="معرف المهمة مثل: task-1" />
+    <textarea id="taskPrompt" rows="3" placeholder="اكتب المطلوب هنا..."></textarea>
+    <button class="gen" onclick="generateTask()">توليد وحفظ</button>
+    <span id="msg"></span>
+  </div>
+
+  <div id="tasksList"></div>
+
+  <script>
+    const base = window.location.origin;
+
+    async function loadTasks() {
+      const res = await fetch(base + "/tasks");
+      const data = await res.json();
+      const box = document.getElementById("tasksList");
+      box.innerHTML = "";
+      data.forEach(t => {
+        const div = document.createElement("div");
+        div.className = "card";
+        div.innerHTML = `
+          <div class="meta">ID: <b>${t.id}</b> | الحالة: <b>${t.status}</b></div>
+          <div><b>الطلب:</b> ${t.prompt}</div>
+          <pre>${t.response || "لا يوجد رد بعد"}</pre>
+          <input id="fb-${t.id}" value="${t.user_feedback || ""}" placeholder="ملاحظتك البشرية..." />
+          <button class="ok" onclick="decide('${t.id}', true)">اعتماد</button>
+          <button class="no" onclick="decide('${t.id}', false)">رفض</button>
+        `;
+        box.appendChild(div);
+      });
+    }
+
+    async function generateTask() {
+      const id = document.getElementById("taskId").value.trim();
+      const prompt = document.getElementById("taskPrompt").value.trim();
+      const msg = document.getElementById("msg");
+      if (!id || !prompt) { msg.textContent = "أدخل المعرف والطلب أولاً."; return; }
+      msg.textContent = "جاري التوليد...";
+      const res = await fetch(base + "/tasks/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id, prompt })
+      });
+      if (!res.ok) { msg.textContent = "تعذر التوليد: " + await res.text(); return; }
+      msg.textContent = "تم الحفظ!";
+      document.getElementById("taskPrompt").value = "";
+      loadTasks();
+    }
+
+    async function decide(id, approved) {
+      const feedback = document.getElementById("fb-" + id).value;
+      await fetch(base + "/tasks/approve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id, approved, feedback })
+      });
+      loadTasks();
+    }
+
+    loadTasks();
+  </script>
+</body>
+</html>`
 
 var (
 	db      *pgxpool.Pool
@@ -143,6 +229,15 @@ func callGroqQwen(ctx context.Context, prompt string) (string, error) {
 		return "", fmt.Errorf("empty response from groq")
 	}
 	return out.Choices[0].Message.Content, nil
+}
+
+func homeHandler(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte(indexPage))
 }
 
 func statusHandler(w http.ResponseWriter, r *http.Request) {
@@ -339,6 +434,7 @@ func main() {
 		defer db.Close()
 	}
 
+	http.HandleFunc("/", homeHandler)
 	http.HandleFunc("/status", statusHandler)
 	http.HandleFunc("/tasks", taskHandler)
 	http.HandleFunc("/tasks/generate", generateTaskHandler)
