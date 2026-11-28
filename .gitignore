@@ -1,5 +1,7 @@
 *.db
 *.sqlite
 backend_engine
+app
+*.log
 .env
 __pycache__/
