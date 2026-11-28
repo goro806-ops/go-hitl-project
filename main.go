@@ -44,6 +44,7 @@ type GroqMessage struct {
 type GroqChatRequest struct {
 	Model           string        `json:"model"`
 	Messages        []GroqMessage `json:"messages"`
+	MaxTokens       int           `json:"max_tokens,omitempty"`
 	Temperature     float64       `json:"temperature,omitempty"`
 	ReasoningFormat string        `json:"reasoning_format,omitempty"`
 }
@@ -217,7 +218,7 @@ func initDB() error {
 		return fmt.Errorf("DATABASE_URL is not set")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	pool, err := pgxpool.New(ctx, dbURL)
@@ -257,16 +258,30 @@ func initDB() error {
 	return nil
 }
 
-func callGroqChat(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
+func truncateRunes(s string, max int) string {
+	s = strings.TrimSpace(s)
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max]) + "..."
+}
+
+func callGroqChat(ctx context.Context, systemPrompt, userPrompt string, maxTokens int) (string, error) {
 	apiKey := os.Getenv("GROQ_API_KEY")
 	if apiKey == "" {
 		return "", fmt.Errorf("GROQ_API_KEY is not set")
 	}
 
+	if maxTokens <= 0 {
+		maxTokens = 450
+	}
+
 	reqBody := GroqChatRequest{
 		Model:           groqModel,
 		ReasoningFormat: "hidden",
-		Temperature:     0.5,
+		MaxTokens:       maxTokens,
+		Temperature:     0.4,
 		Messages: []GroqMessage{
 			{Role: "system", Content: systemPrompt},
 			{Role: "user", Content: userPrompt},
@@ -285,7 +300,7 @@ func callGroqChat(ctx context.Context, systemPrompt, userPrompt string) (string,
 	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 45 * time.Second}
+	client := &http.Client{Timeout: 85 * time.Second}
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		return "", err
@@ -313,26 +328,30 @@ func buildGoalContext(ctx context.Context, goalID string, currentStep int) strin
 	}
 
 	rows, err := db.Query(ctx, `
-		SELECT step_order, prompt, response
+		SELECT step_order, response
 		FROM tasks
 		WHERE goal_id = $1 AND step_order < $2 AND status = 'approved' AND response <> ''
-		ORDER BY step_order ASC
+		ORDER BY step_order DESC
+		LIMIT 2
 	`, goalID, currentStep)
 	if err != nil {
 		return ""
 	}
 	defer rows.Close()
 
-	var sb strings.Builder
+	var items []string
 	for rows.Next() {
 		var order int
-		var stepPrompt, stepResponse string
-		if err := rows.Scan(&order, &stepPrompt, &stepResponse); err != nil {
+		var stepResponse string
+		if err := rows.Scan(&order, &stepResponse); err != nil {
 			continue
 		}
-		sb.WriteString(fmt.Sprintf("- الخطوة %d (%s):\n%s\n\n", order, stepPrompt, stepResponse))
+		items = append(items, fmt.Sprintf("- خطوة %d: %s", order, truncateRunes(stepResponse, 220)))
 	}
-	return strings.TrimSpace(sb.String())
+	for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
+		items[i], items[j] = items[j], items[i]
+	}
+	return strings.Join(items, "\n")
 }
 
 func extractJSONArray(raw string) string {
@@ -361,7 +380,7 @@ func homeHandler(w http.ResponseWriter, r *http.Request) {
 
 func statusHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 
 	dbReady := false
@@ -389,7 +408,7 @@ func taskHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
 	if r.Method == http.MethodGet {
@@ -444,11 +463,11 @@ func planGoalHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	planCtx, planCancel := context.WithTimeout(r.Context(), 50*time.Second)
+	planCtx, planCancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer planCancel()
 
-	sysPrompt := "أنت مخطط أهداف هندسي. قسّم الهدف إلى 3 إلى 5 خطوات متسلسلة واضحة. أعد JSON فقط كمصفوفة كائنات بالصيغة: [{\"step_order\":1,\"title\":\"...\",\"prompt\":\"...\"}] دون أي نص إضافي."
-	rawPlan, err := callGroqChat(planCtx, sysPrompt, "الهدف: "+req.Goal)
+	sysPrompt := "قسّم الهدف إلى 3 خطوات قصيرة ومباشرة فقط. أعد JSON فقط بالصيغة: [{\"step_order\":1,\"title\":\"...\",\"prompt\":\"...\"}] واجعل كل prompt مختصراً في جملة واحدة."
+	rawPlan, err := callGroqChat(planCtx, sysPrompt, "الهدف: "+truncateRunes(req.Goal, 250), 350)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -457,11 +476,14 @@ func planGoalHandler(w http.ResponseWriter, r *http.Request) {
 	var steps []PlannedStep
 	if err := json.Unmarshal([]byte(extractJSONArray(rawPlan)), &steps); err != nil || len(steps) == 0 {
 		steps = []PlannedStep{
-			{StepOrder: 1, Title: "تحليل وتنفيذ الهدف", Prompt: req.Goal},
+			{StepOrder: 1, Title: "تنفيذ الهدف", Prompt: truncateRunes(req.Goal, 220)},
 		}
 	}
+	if len(steps) > 3 {
+		steps = steps[:3]
+	}
 
-	dbCtx, dbCancel := context.WithTimeout(r.Context(), 10*time.Second)
+	dbCtx, dbCancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer dbCancel()
 
 	created := []Task{}
@@ -471,9 +493,9 @@ func planGoalHandler(w http.ResponseWriter, r *http.Request) {
 			order = i + 1
 		}
 		taskID := fmt.Sprintf("%s-step-%d", req.GoalID, order)
-		taskPrompt := s.Prompt
+		taskPrompt := truncateRunes(s.Prompt, 240)
 		if s.Title != "" && !strings.Contains(taskPrompt, s.Title) {
-			taskPrompt = s.Title + ": " + taskPrompt
+			taskPrompt = truncateRunes(s.Title+": "+taskPrompt, 260)
 		}
 
 		t := Task{
@@ -523,7 +545,7 @@ func generateTaskHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dbCtx, dbCancel := context.WithTimeout(r.Context(), 5*time.Second)
+	dbCtx, dbCancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer dbCancel()
 
 	if t.Prompt == "" {
@@ -547,13 +569,13 @@ func generateTaskHandler(w http.ResponseWriter, r *http.Request) {
 	priorContext := buildGoalContext(dbCtx, t.GoalID, t.StepOrder)
 	finalPrompt := t.Prompt
 	if priorContext != "" {
-		finalPrompt = fmt.Sprintf("سياق الخطوات السابقة المعتمدة للهدف (%s):\n%s\nالمهمة الحالية:\n%s", t.GoalID, priorContext, t.Prompt)
+		finalPrompt = fmt.Sprintf("سياق سابق مختصر:\n%s\n\nالمهمة:\n%s", priorContext, t.Prompt)
 	}
 
-	genCtx, genCancel := context.WithTimeout(r.Context(), 50*time.Second)
+	genCtx, genCancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer genCancel()
 
-	aiReply, err := callGroqChat(genCtx, "أنت منفذ مهام هندسي دقيق يبني مخرجاته على سياق الخطوات المعتمدة السابقة بدقة ووضوح.", finalPrompt)
+	aiReply, err := callGroqChat(genCtx, "نفّذ المهمة بدقة وإيجاز مركّز دون حشو.", finalPrompt, 450)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -601,7 +623,7 @@ func approveHandler(w http.ResponseWriter, r *http.Request) {
 	tasksMu.Lock()
 	defer tasksMu.Unlock()
 
-	ctx, cancel := context.WithTimeout(r.Context(), 55*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 95*time.Second)
 	defer cancel()
 
 	var current Task
@@ -631,14 +653,17 @@ func approveHandler(w http.ResponseWriter, r *http.Request) {
 	priorContext := buildGoalContext(ctx, current.GoalID, current.StepOrder)
 	contextBlock := ""
 	if priorContext != "" {
-		contextBlock = fmt.Sprintf("\nسياق الخطوات السابقة المعتمدة:\n%s\n", priorContext)
+		contextBlock = "سياق سابق مختصر:\n" + priorContext + "\n\n"
 	}
 
 	refinePrompt := fmt.Sprintf(
-		"%sالمهمة الأصلية:\n%s\n\nالرد السابق المرفوض:\n%s\n\nملاحظة المراجع البشري:\n%s\n\nأعد صياغة وتنفيذ المهمة بشكل أفضل يعالج الملاحظة بدقة.",
-		contextBlock, current.Prompt, current.Response, req.Feedback,
+		"%sالمهمة: %s\nالرد المرفوض: %s\nملاحظة المراجع: %s\nأعد التنفيذ بإيجاز مع معالجة الملاحظة.",
+		contextBlock,
+		current.Prompt,
+		truncateRunes(current.Response, 300),
+		truncateRunes(req.Feedback, 250),
 	)
-	newReply, err := callGroqChat(ctx, "أنت محرك تحسين ذاتي يعالج ملاحظات الرفض البشرية بدقة.", refinePrompt)
+	newReply, err := callGroqChat(ctx, "حسّن الرد بناءً على الملاحظة بدقة واختصار.", refinePrompt, 450)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
