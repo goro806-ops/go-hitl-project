@@ -86,38 +86,48 @@ const indexPage = `<!DOCTYPE html>
   <div id="tasksList"></div>
 
   <script>
-    const base = window.location.origin;
+    var base = window.location.origin;
+
+    function escapeHtml(str) {
+      return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
 
     async function loadTasks() {
-      const res = await fetch(base + "/tasks");
-      const data = await res.json();
-      const box = document.getElementById("tasksList");
+      var res = await fetch(base + "/tasks");
+      var data = await res.json();
+      var box = document.getElementById("tasksList");
       box.innerHTML = "";
-      data.forEach(t => {
-        const div = document.createElement("div");
+      data.forEach(function(t) {
+        var div = document.createElement("div");
         div.className = "card";
-        div.innerHTML = `
-          <div class="meta">ID: <b>${t.id}</b> | الحالة: <b>${t.status}</b></div>
-          <div><b>الطلب:</b> ${t.prompt}</div>
-          <pre>${t.response || "لا يوجد رد بعد"}</pre>
-          <input id="fb-${t.id}" value="${t.user_feedback || ""}" placeholder="ملاحظتك البشرية..." />
-          <button class="ok" onclick="decide('${t.id}', true)">اعتماد</button>
-          <button class="no" onclick="decide('${t.id}', false)">رفض</button>
-        `;
+        var respText = t.response ? escapeHtml(t.response) : "لا يوجد رد بعد";
+        var fbVal = escapeHtml(t.user_feedback || "");
+        var safeId = escapeHtml(t.id);
+        div.innerHTML =
+          '<div class="meta">ID: <b>' + safeId + '</b> | الحالة: <b>' + escapeHtml(t.status) + '</b></div>' +
+          '<div><b>الطلب:</b> ' + escapeHtml(t.prompt) + '</div>' +
+          '<pre>' + respText + '</pre>' +
+          '<input id="fb-' + safeId + '" value="' + fbVal + '" placeholder="ملاحظتك البشرية..." />' +
+          '<button class="ok" onclick="decide(\'' + safeId + '\', true)">اعتماد</button>' +
+          '<button class="no" onclick="decide(\'' + safeId + '\', false)">رفض</button>';
         box.appendChild(div);
       });
     }
 
     async function generateTask() {
-      const id = document.getElementById("taskId").value.trim();
-      const prompt = document.getElementById("taskPrompt").value.trim();
-      const msg = document.getElementById("msg");
+      var id = document.getElementById("taskId").value.trim();
+      var prompt = document.getElementById("taskPrompt").value.trim();
+      var msg = document.getElementById("msg");
       if (!id || !prompt) { msg.textContent = "أدخل المعرف والطلب أولاً."; return; }
       msg.textContent = "جاري التوليد...";
-      const res = await fetch(base + "/tasks/generate", {
+      var res = await fetch(base + "/tasks/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id, prompt })
+        body: JSON.stringify({ id: id, prompt: prompt })
       });
       if (!res.ok) { msg.textContent = "تعذر التوليد: " + await res.text(); return; }
       msg.textContent = "تم الحفظ!";
@@ -126,11 +136,11 @@ const indexPage = `<!DOCTYPE html>
     }
 
     async function decide(id, approved) {
-      const feedback = document.getElementById("fb-" + id).value;
+      var feedback = document.getElementById("fb-" + id).value;
       await fetch(base + "/tasks/approve", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id, approved, feedback })
+        body: JSON.stringify({ id: id, approved: approved, feedback: feedback })
       });
       loadTasks();
     }
