@@ -1,0 +1,5 @@
+*.db
+*.sqlite
+backend_engine
+.env
+__pycache__/
