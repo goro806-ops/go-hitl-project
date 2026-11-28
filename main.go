@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +18,9 @@ import (
 
 type Task struct {
 	ID           string `json:"id"`
+	GoalID       string `json:"goal_id,omitempty"`
+	StepOrder    int    `json:"step_order"`
+	Attempts     int    `json:"attempts"`
 	Prompt       string `json:"prompt"`
 	Response     string `json:"response,omitempty"`
 	Status       string `json:"status"`
@@ -52,6 +56,12 @@ type GroqChatResponse struct {
 	} `json:"choices"`
 }
 
+type PlannedStep struct {
+	StepOrder int    `json:"step_order"`
+	Title     string `json:"title"`
+	Prompt    string `json:"prompt"`
+}
+
 const groqModel = "qwen/qwen3.8-27b"
 
 const indexPage = `<!DOCTYPE html>
@@ -59,12 +69,13 @@ const indexPage = `<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>لوحة HITL المترابطة</title>
+  <title>محرك الأهداف وHITL</title>
   <style>
-    body { font-family: system-ui, sans-serif; max-width: 760px; margin: 24px auto; padding: 0 14px; background: #0f172a; color: #f8fafc; }
+    body { font-family: system-ui, sans-serif; max-width: 820px; margin: 24px auto; padding: 0 14px; background: #0f172a; color: #f8fafc; }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 14px; margin-bottom: 14px; }
     input, textarea { width: 100%; box-sizing: border-box; margin: 6px 0 10px; padding: 9px; border-radius: 7px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; }
-    button { padding: 8px 14px; border: 0; border-radius: 7px; cursor: pointer; font-weight: 600; margin-left: 6px; }
+    button { padding: 8px 14px; border: 0; border-radius: 7px; cursor: pointer; font-weight: 600; margin-left: 6px; margin-top: 4px; }
+    .plan { background: #7c3aed; color: #fff; }
     .gen { background: #2563eb; color: #fff; }
     .ok { background: #16a34a; color: #fff; }
     .no { background: #dc2626; color: #fff; }
@@ -73,12 +84,20 @@ const indexPage = `<!DOCTYPE html>
   </style>
 </head>
 <body>
-  <h2>نظام المهام والتغذية الراجعة البشرية (HITL)</h2>
+  <h2>محرك الأهداف والتغذية الراجعة البشرية (Goal Engine + HITL)</h2>
 
   <div class="card">
-    <h3>توليد مهمة جديدة عبر qwen/qwen3.8-27b</h3>
+    <h3>تفكيك هدف عام إلى خطوات متسلسلة (/goals/plan)</h3>
+    <input id="goalId" placeholder="معرف الهدف مثل: goal-1" />
+    <textarea id="goalText" rows="2" placeholder="اكتب الهدف العام هنا ليُقسّم إلى خطوات..."></textarea>
+    <button class="plan" onclick="planGoal()">تفكيك الهدف وحفظ الخطوات</button>
+    <span id="goalMsg"></span>
+  </div>
+
+  <div class="card">
+    <h3>توليد مهمة فردية مباشرة عبر qwen/qwen3.8-27b</h3>
     <input id="taskId" placeholder="معرف المهمة مثل: task-1" />
-    <textarea id="taskPrompt" rows="3" placeholder="اكتب المطلوب هنا..."></textarea>
+    <textarea id="taskPrompt" rows="2" placeholder="اكتب المطلوب هنا..."></textarea>
     <button class="gen" onclick="generateTask()">توليد وحفظ</button>
     <span id="msg"></span>
   </div>
@@ -104,18 +123,38 @@ const indexPage = `<!DOCTYPE html>
       data.forEach(function(t) {
         var div = document.createElement("div");
         div.className = "card";
-        var respText = t.response ? escapeHtml(t.response) : "لا يوجد رد بعد";
+        var respText = t.response ? escapeHtml(t.response) : "بانتظار التوليد...";
         var fbVal = escapeHtml(t.user_feedback || "");
         var safeId = escapeHtml(t.id);
+        var goalInfo = t.goal_id ? " | الهدف: <b>" + escapeHtml(t.goal_id) + "</b>" : "";
+        var stepInfo = " | خطوة: <b>" + (t.step_order || 1) + "</b> | محاولة: <b>" + (t.attempts || 1) + "</b>";
         div.innerHTML =
-          '<div class="meta">ID: <b>' + safeId + '</b> | الحالة: <b>' + escapeHtml(t.status) + '</b></div>' +
-          '<div><b>الطلب:</b> ' + escapeHtml(t.prompt) + '</div>' +
+          '<div class="meta">ID: <b>' + safeId + '</b>' + goalInfo + stepInfo + ' | الحالة: <b>' + escapeHtml(t.status) + '</b></div>' +
+          '<div><b>المهمة:</b> ' + escapeHtml(t.prompt) + '</div>' +
           '<pre>' + respText + '</pre>' +
           '<input id="fb-' + safeId + '" value="' + fbVal + '" placeholder="ملاحظتك البشرية..." />' +
           '<button class="ok" onclick="decide(\'' + safeId + '\', true)">اعتماد</button>' +
-          '<button class="no" onclick="decide(\'' + safeId + '\', false)">رفض</button>';
+          '<button class="gen" onclick="runTask(\'' + safeId + '\')">تنفيذ / إعادة توليد</button>' +
+          '<button class="no" onclick="decide(\'' + safeId + '\', false)">رفض وتحسين تلقائي</button>';
         box.appendChild(div);
       });
+    }
+
+    async function planGoal() {
+      var goalId = document.getElementById("goalId").value.trim();
+      var goal = document.getElementById("goalText").value.trim();
+      var msg = document.getElementById("goalMsg");
+      if (!goalId || !goal) { msg.textContent = "أدخل معرف الهدف والهدف أولاً."; return; }
+      msg.textContent = "جاري تفكيك الهدف...";
+      var res = await fetch(base + "/goals/plan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ goal_id: goalId, goal: goal })
+      });
+      if (!res.ok) { msg.textContent = "تعذر التفكيك: " + await res.text(); return; }
+      msg.textContent = "تم إنشاء الخطوات!";
+      document.getElementById("goalText").value = "";
+      loadTasks();
     }
 
     async function generateTask() {
@@ -127,7 +166,7 @@ const indexPage = `<!DOCTYPE html>
       var res = await fetch(base + "/tasks/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: id, prompt: prompt })
+        body: JSON.stringify({ id: id, prompt: prompt, step_order: 1 })
       });
       if (!res.ok) { msg.textContent = "تعذر التوليد: " + await res.text(); return; }
       msg.textContent = "تم الحفظ!";
@@ -135,13 +174,30 @@ const indexPage = `<!DOCTYPE html>
       loadTasks();
     }
 
+    async function runTask(id) {
+      var msg = document.getElementById("msg");
+      msg.textContent = "جاري تنفيذ المهمة " + id + "...";
+      var res = await fetch(base + "/tasks/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: id })
+      });
+      if (!res.ok) { msg.textContent = "خطأ: " + await res.text(); return; }
+      msg.textContent = "اكتمل التوليد!";
+      loadTasks();
+    }
+
     async function decide(id, approved) {
       var feedback = document.getElementById("fb-" + id).value;
-      await fetch(base + "/tasks/approve", {
+      var msg = document.getElementById("msg");
+      msg.textContent = approved ? "جاري الاعتماد..." : "جاري الرفض وإعادة التوليد بناءً على ملاحظتك...";
+      var res = await fetch(base + "/tasks/approve", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id: id, approved: approved, feedback: feedback })
       });
+      if (!res.ok) { msg.textContent = "خطأ: " + await res.text(); return; }
+      msg.textContent = approved ? "تم الاعتماد!" : "تم التحديث وإعادة التوليد!";
       loadTasks();
     }
 
@@ -176,6 +232,9 @@ func initDB() error {
 	_, err = pool.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS tasks (
 			id TEXT PRIMARY KEY,
+			goal_id TEXT NOT NULL DEFAULT '',
+			step_order INT NOT NULL DEFAULT 1,
+			attempts INT NOT NULL DEFAULT 1,
 			prompt TEXT NOT NULL,
 			response TEXT NOT NULL DEFAULT '',
 			status TEXT NOT NULL DEFAULT 'pending',
@@ -187,11 +246,18 @@ func initDB() error {
 		return err
 	}
 
+	_, _ = pool.Exec(ctx, `
+		ALTER TABLE tasks
+			ADD COLUMN IF NOT EXISTS goal_id TEXT NOT NULL DEFAULT '',
+			ADD COLUMN IF NOT EXISTS step_order INT NOT NULL DEFAULT 1,
+			ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 1
+	`)
+
 	db = pool
 	return nil
 }
 
-func callGroqQwen(ctx context.Context, prompt string) (string, error) {
+func callGroqChat(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
 	apiKey := os.Getenv("GROQ_API_KEY")
 	if apiKey == "" {
 		return "", fmt.Errorf("GROQ_API_KEY is not set")
@@ -200,10 +266,10 @@ func callGroqQwen(ctx context.Context, prompt string) (string, error) {
 	reqBody := GroqChatRequest{
 		Model:           groqModel,
 		ReasoningFormat: "hidden",
-		Temperature:     0.7,
+		Temperature:     0.5,
 		Messages: []GroqMessage{
-			{Role: "system", Content: "أنت مساعد هندسي دقيق وتجيب بوضوح واختصار."},
-			{Role: "user", Content: prompt},
+			{Role: "system", Content: systemPrompt},
+			{Role: "user", Content: userPrompt},
 		},
 	}
 
@@ -241,6 +307,21 @@ func callGroqQwen(ctx context.Context, prompt string) (string, error) {
 	return out.Choices[0].Message.Content, nil
 }
 
+func extractJSONArray(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "```json")
+	s = strings.TrimPrefix(s, "```")
+	s = strings.TrimSuffix(s, "```")
+	s = strings.TrimSpace(s)
+
+	start := strings.Index(s, "[")
+	end := strings.LastIndex(s, "]")
+	if start != -1 && end != -1 && end >= start {
+		return s[start : end+1]
+	}
+	return s
+}
+
 func homeHandler(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
@@ -264,7 +345,7 @@ func statusHandler(w http.ResponseWriter, r *http.Request) {
 
 	resp := StatusResponse{
 		Status:  "healthy",
-		Message: "Go HITL Backend with Supabase & Groq Ready!",
+		Message: "Go HITL Engine with Supabase & Groq Ready!",
 		DBReady: dbReady,
 		HasGroq: os.Getenv("GROQ_API_KEY") != "",
 		Model:   groqModel,
@@ -283,34 +364,12 @@ func taskHandler(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 
-	if r.Method == http.MethodPost {
-		var t Task
-		if err := json.NewDecoder(r.Body).Decode(&t); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		if t.ID == "" {
-			http.Error(w, "id is required", http.StatusBadRequest)
-			return
-		}
-		t.Status = "pending"
-
-		_, err := db.Exec(ctx, `
-			INSERT INTO tasks (id, prompt, response, status, user_feedback)
-			VALUES ($1, $2, $3, $4, $5)
-			ON CONFLICT (id) DO UPDATE
-			SET prompt = EXCLUDED.prompt, response = EXCLUDED.response, status = EXCLUDED.status, user_feedback = EXCLUDED.user_feedback
-		`, t.ID, t.Prompt, t.Response, t.Status, t.UserFeedback)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		json.NewEncoder(w).Encode(t)
-		return
-	}
-
 	if r.Method == http.MethodGet {
-		rows, err := db.Query(ctx, `SELECT id, prompt, response, status, user_feedback FROM tasks`)
+		rows, err := db.Query(ctx, `
+			SELECT id, goal_id, step_order, attempts, prompt, response, status, user_feedback
+			FROM tasks
+			ORDER BY goal_id DESC, step_order ASC, id ASC
+		`)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -320,7 +379,7 @@ func taskHandler(w http.ResponseWriter, r *http.Request) {
 		list := []Task{}
 		for rows.Next() {
 			var t Task
-			if err := rows.Scan(&t.ID, &t.Prompt, &t.Response, &t.Status, &t.UserFeedback); err != nil {
+			if err := rows.Scan(&t.ID, &t.GoalID, &t.StepOrder, &t.Attempts, &t.Prompt, &t.Response, &t.Status, &t.UserFeedback); err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
@@ -331,6 +390,88 @@ func taskHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+}
+
+func planGoalHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if db == nil {
+		http.Error(w, "Database not connected", http.StatusServiceUnavailable)
+		return
+	}
+
+	var req struct {
+		GoalID string `json:"goal_id"`
+		Goal   string `json:"goal"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if req.GoalID == "" || req.Goal == "" {
+		http.Error(w, "goal_id and goal are required", http.StatusBadRequest)
+		return
+	}
+
+	planCtx, planCancel := context.WithTimeout(r.Context(), 50*time.Second)
+	defer planCancel()
+
+	sysPrompt := "أنت مخطط أهداف هندسي. قسّم الهدف إلى 3 إلى 5 خطوات متسلسلة واضحة. أعد JSON فقط كمصفوفة كائنات بالصيغة: [{\"step_order\":1,\"title\":\"...\",\"prompt\":\"...\"}] دون أي نص إضافي."
+	rawPlan, err := callGroqChat(planCtx, sysPrompt, "الهدف: "+req.Goal)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+
+	var steps []PlannedStep
+	if err := json.Unmarshal([]byte(extractJSONArray(rawPlan)), &steps); err != nil || len(steps) == 0 {
+		steps = []PlannedStep{
+			{StepOrder: 1, Title: "تحليل وتنفيذ الهدف", Prompt: req.Goal},
+		}
+	}
+
+	dbCtx, dbCancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer dbCancel()
+
+	created := []Task{}
+	for i, s := range steps {
+		order := s.StepOrder
+		if order <= 0 {
+			order = i + 1
+		}
+		taskID := fmt.Sprintf("%s-step-%d", req.GoalID, order)
+		taskPrompt := s.Prompt
+		if s.Title != "" && !strings.Contains(taskPrompt, s.Title) {
+			taskPrompt = s.Title + ": " + taskPrompt
+		}
+
+		t := Task{
+			ID:        taskID,
+			GoalID:    req.GoalID,
+			StepOrder: order,
+			Attempts:  1,
+			Prompt:    taskPrompt,
+			Response:  "",
+			Status:    "pending",
+		}
+
+		_, err := db.Exec(dbCtx, `
+			INSERT INTO tasks (id, goal_id, step_order, attempts, prompt, response, status, user_feedback)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			ON CONFLICT (id) DO UPDATE
+			SET goal_id = EXCLUDED.goal_id, step_order = EXCLUDED.step_order, prompt = EXCLUDED.prompt, status = 'pending'
+		`, t.ID, t.GoalID, t.StepOrder, t.Attempts, t.Prompt, t.Response, t.Status, t.UserFeedback)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		created = append(created, t)
+	}
+
+	json.NewEncoder(w).Encode(created)
 }
 
 func generateTaskHandler(w http.ResponseWriter, r *http.Request) {
@@ -349,15 +490,36 @@ func generateTaskHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if t.ID == "" || t.Prompt == "" {
-		http.Error(w, "id and prompt are required", http.StatusBadRequest)
+	if t.ID == "" {
+		http.Error(w, "id is required", http.StatusBadRequest)
 		return
+	}
+
+	dbCtx, dbCancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer dbCancel()
+
+	if t.Prompt == "" {
+		err := db.QueryRow(dbCtx, `
+			SELECT goal_id, step_order, attempts, prompt, user_feedback
+			FROM tasks WHERE id = $1
+		`, t.ID).Scan(&t.GoalID, &t.StepOrder, &t.Attempts, &t.Prompt, &t.UserFeedback)
+		if err != nil {
+			http.Error(w, "prompt is required for new task", http.StatusBadRequest)
+			return
+		}
+	}
+
+	if t.StepOrder <= 0 {
+		t.StepOrder = 1
+	}
+	if t.Attempts <= 0 {
+		t.Attempts = 1
 	}
 
 	genCtx, genCancel := context.WithTimeout(r.Context(), 50*time.Second)
 	defer genCancel()
 
-	aiReply, err := callGroqQwen(genCtx, t.Prompt)
+	aiReply, err := callGroqChat(genCtx, "أنت منفذ مهام هندسي دقيق وتقدم مخرجات عملية ومباشرة.", t.Prompt)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -366,15 +528,13 @@ func generateTaskHandler(w http.ResponseWriter, r *http.Request) {
 	t.Response = aiReply
 	t.Status = "pending"
 
-	dbCtx, dbCancel := context.WithTimeout(r.Context(), 5*time.Second)
-	defer dbCancel()
-
 	_, err = db.Exec(dbCtx, `
-		INSERT INTO tasks (id, prompt, response, status, user_feedback)
-		VALUES ($1, $2, $3, $4, $5)
+		INSERT INTO tasks (id, goal_id, step_order, attempts, prompt, response, status, user_feedback)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (id) DO UPDATE
-		SET prompt = EXCLUDED.prompt, response = EXCLUDED.response, status = EXCLUDED.status, user_feedback = EXCLUDED.user_feedback
-	`, t.ID, t.Prompt, t.Response, t.Status, t.UserFeedback)
+		SET goal_id = EXCLUDED.goal_id, step_order = EXCLUDED.step_order, attempts = EXCLUDED.attempts,
+		    prompt = EXCLUDED.prompt, response = EXCLUDED.response, status = EXCLUDED.status, user_feedback = EXCLUDED.user_feedback
+	`, t.ID, t.GoalID, t.StepOrder, t.Attempts, t.Prompt, t.Response, t.Status, t.UserFeedback)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -404,37 +564,66 @@ func approveHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	status := "rejected"
-	if req.Approved {
-		status = "approved"
-	}
-
 	tasksMu.Lock()
 	defer tasksMu.Unlock()
 
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 55*time.Second)
 	defer cancel()
 
-	cmdTag, err := db.Exec(ctx, `
-		UPDATE tasks SET status = $1, user_feedback = $2 WHERE id = $3
-	`, status, req.Feedback, req.ID)
+	var current Task
+	err := db.QueryRow(ctx, `
+		SELECT id, goal_id, step_order, attempts, prompt, response, status, user_feedback
+		FROM tasks WHERE id = $1
+	`, req.ID).Scan(&current.ID, &current.GoalID, &current.StepOrder, &current.Attempts, &current.Prompt, &current.Response, &current.Status, &current.UserFeedback)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	if cmdTag.RowsAffected() == 0 {
 		http.Error(w, "Task not found", http.StatusNotFound)
 		return
 	}
 
-	var updated Task
-	err = db.QueryRow(ctx, `SELECT id, prompt, response, status, user_feedback FROM tasks WHERE id = $1`, req.ID).
-		Scan(&updated.ID, &updated.Prompt, &updated.Response, &updated.Status, &updated.UserFeedback)
+	if req.Approved {
+		_, err = db.Exec(ctx, `
+			UPDATE tasks SET status = 'approved', user_feedback = $1 WHERE id = $2
+		`, req.Feedback, req.ID)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		current.Status = "approved"
+		current.UserFeedback = req.Feedback
+		json.NewEncoder(w).Encode(current)
+		return
+	}
+
+	refinePrompt := fmt.Sprintf(
+		"المهمة الأصلية:\n%s\n\nالرد السابق المرفوض:\n%s\n\nملاحظة المراجع البشري:\n%s\n\nأعد صياغة وتنفيذ المهمة بشكل أفضل يعالج الملاحظة بدقة.",
+		current.Prompt, current.Response, req.Feedback,
+	)
+	newReply, err := callGroqChat(ctx, "أنت محرك تحسين ذاتي يعالج ملاحظات الرفض البشرية بدقة.", refinePrompt)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+
+	newAttempts := current.Attempts + 1
+	if newAttempts <= 0 {
+		newAttempts = 2
+	}
+
+	_, err = db.Exec(ctx, `
+		UPDATE tasks
+		SET response = $1, status = 'pending', user_feedback = $2, attempts = $3
+		WHERE id = $4
+	`, newReply, req.Feedback, newAttempts, req.ID)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	json.NewEncoder(w).Encode(updated)
+
+	current.Response = newReply
+	current.Status = "pending"
+	current.UserFeedback = req.Feedback
+	current.Attempts = newAttempts
+	json.NewEncoder(w).Encode(current)
 }
 
 func main() {
@@ -447,6 +636,7 @@ func main() {
 	http.HandleFunc("/", homeHandler)
 	http.HandleFunc("/status", statusHandler)
 	http.HandleFunc("/tasks", taskHandler)
+	http.HandleFunc("/goals/plan", planGoalHandler)
 	http.HandleFunc("/tasks/generate", generateTaskHandler)
 	http.HandleFunc("/tasks/approve", approveHandler)
 
