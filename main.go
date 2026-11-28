@@ -307,6 +307,34 @@ func callGroqChat(ctx context.Context, systemPrompt, userPrompt string) (string,
 	return out.Choices[0].Message.Content, nil
 }
 
+func buildGoalContext(ctx context.Context, goalID string, currentStep int) string {
+	if db == nil || strings.TrimSpace(goalID) == "" {
+		return ""
+	}
+
+	rows, err := db.Query(ctx, `
+		SELECT step_order, prompt, response
+		FROM tasks
+		WHERE goal_id = $1 AND step_order < $2 AND status = 'approved' AND response <> ''
+		ORDER BY step_order ASC
+	`, goalID, currentStep)
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+
+	var sb strings.Builder
+	for rows.Next() {
+		var order int
+		var stepPrompt, stepResponse string
+		if err := rows.Scan(&order, &stepPrompt, &stepResponse); err != nil {
+			continue
+		}
+		sb.WriteString(fmt.Sprintf("- الخطوة %d (%s):\n%s\n\n", order, stepPrompt, stepResponse))
+	}
+	return strings.TrimSpace(sb.String())
+}
+
 func extractJSONArray(raw string) string {
 	s := strings.TrimSpace(raw)
 	s = strings.TrimPrefix(s, "```json")
@@ -516,10 +544,16 @@ func generateTaskHandler(w http.ResponseWriter, r *http.Request) {
 		t.Attempts = 1
 	}
 
+	priorContext := buildGoalContext(dbCtx, t.GoalID, t.StepOrder)
+	finalPrompt := t.Prompt
+	if priorContext != "" {
+		finalPrompt = fmt.Sprintf("سياق الخطوات السابقة المعتمدة للهدف (%s):\n%s\nالمهمة الحالية:\n%s", t.GoalID, priorContext, t.Prompt)
+	}
+
 	genCtx, genCancel := context.WithTimeout(r.Context(), 50*time.Second)
 	defer genCancel()
 
-	aiReply, err := callGroqChat(genCtx, "أنت منفذ مهام هندسي دقيق وتقدم مخرجات عملية ومباشرة.", t.Prompt)
+	aiReply, err := callGroqChat(genCtx, "أنت منفذ مهام هندسي دقيق يبني مخرجاته على سياق الخطوات المعتمدة السابقة بدقة ووضوح.", finalPrompt)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -594,9 +628,15 @@ func approveHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	priorContext := buildGoalContext(ctx, current.GoalID, current.StepOrder)
+	contextBlock := ""
+	if priorContext != "" {
+		contextBlock = fmt.Sprintf("\nسياق الخطوات السابقة المعتمدة:\n%s\n", priorContext)
+	}
+
 	refinePrompt := fmt.Sprintf(
-		"المهمة الأصلية:\n%s\n\nالرد السابق المرفوض:\n%s\n\nملاحظة المراجع البشري:\n%s\n\nأعد صياغة وتنفيذ المهمة بشكل أفضل يعالج الملاحظة بدقة.",
-		current.Prompt, current.Response, req.Feedback,
+		"%sالمهمة الأصلية:\n%s\n\nالرد السابق المرفوض:\n%s\n\nملاحظة المراجع البشري:\n%s\n\nأعد صياغة وتنفيذ المهمة بشكل أفضل يعالج الملاحظة بدقة.",
+		contextBlock, current.Prompt, current.Response, req.Feedback,
 	)
 	newReply, err := callGroqChat(ctx, "أنت محرك تحسين ذاتي يعالج ملاحظات الرفض البشرية بدقة.", refinePrompt)
 	if err != nil {
