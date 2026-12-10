@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,6 +45,26 @@ type TaskEvent struct {
 	Feedback  string    `json:"feedback,omitempty"`
 	Error     string    `json:"error,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+}
+type GoalCheckpoint struct {
+	GoalID     string    `json:"goal_id"`
+	GoalText   string    `json:"goal_text"`
+	PlanJSON   string    `json:"plan_json"`
+	Status     string    `json:"status"`
+	LastTaskID string    `json:"last_task_id,omitempty"`
+	LastStep   int       `json:"last_step"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+type Artifact struct {
+	ID          int64     `json:"id"`
+	GoalID      string    `json:"goal_id"`
+	TaskID      string    `json:"task_id"`
+	Name        string    `json:"name"`
+	ContentType string    `json:"content_type"`
+	Content     string    `json:"content"`
+	Checksum    string    `json:"checksum"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 type StatusResponse struct {
 	Status  string   `json:"status"`
@@ -115,7 +136,7 @@ func initDB() error {
 		pool.Close()
 		return e
 	}
-	queries := []string{`CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,goal_id TEXT NOT NULL DEFAULT '',step_order INT NOT NULL DEFAULT 1,depends_on TEXT NOT NULL DEFAULT '',attempts INT NOT NULL DEFAULT 1,max_attempts INT NOT NULL DEFAULT 3,worker TEXT NOT NULL DEFAULT 'llm',validator TEXT NOT NULL DEFAULT '',input_json TEXT NOT NULL DEFAULT '',prompt TEXT NOT NULL,response TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'queued',user_feedback TEXT NOT NULL DEFAULT '')`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS depends_on TEXT NOT NULL DEFAULT ''`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 1`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS max_attempts INT NOT NULL DEFAULT 3`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS worker TEXT NOT NULL DEFAULT 'llm'`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS validator TEXT NOT NULL DEFAULT ''`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS input_json TEXT NOT NULL DEFAULT ''`, `CREATE TABLE IF NOT EXISTS task_events(id BIGSERIAL PRIMARY KEY,task_id TEXT NOT NULL,attempt INT NOT NULL,worker TEXT NOT NULL DEFAULT 'llm',status TEXT NOT NULL,response TEXT NOT NULL DEFAULT '',feedback TEXT NOT NULL DEFAULT '',error TEXT NOT NULL DEFAULT '',created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`}
+	queries := []string{`CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,goal_id TEXT NOT NULL DEFAULT '',step_order INT NOT NULL DEFAULT 1,depends_on TEXT NOT NULL DEFAULT '',attempts INT NOT NULL DEFAULT 1,max_attempts INT NOT NULL DEFAULT 3,worker TEXT NOT NULL DEFAULT 'llm',validator TEXT NOT NULL DEFAULT '',input_json TEXT NOT NULL DEFAULT '',prompt TEXT NOT NULL,response TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'queued',user_feedback TEXT NOT NULL DEFAULT '')`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS depends_on TEXT NOT NULL DEFAULT ''`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 1`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS max_attempts INT NOT NULL DEFAULT 3`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS worker TEXT NOT NULL DEFAULT 'llm'`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS validator TEXT NOT NULL DEFAULT ''`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS input_json TEXT NOT NULL DEFAULT ''`, `CREATE TABLE IF NOT EXISTS task_events(id BIGSERIAL PRIMARY KEY,task_id TEXT NOT NULL,attempt INT NOT NULL,worker TEXT NOT NULL DEFAULT 'llm',status TEXT NOT NULL,response TEXT NOT NULL DEFAULT '',feedback TEXT NOT NULL DEFAULT '',error TEXT NOT NULL DEFAULT '',created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`, `CREATE TABLE IF NOT EXISTS goal_checkpoints(goal_id TEXT PRIMARY KEY,goal_text TEXT NOT NULL DEFAULT '',plan_json TEXT NOT NULL DEFAULT '[]',status TEXT NOT NULL DEFAULT 'planned',last_task_id TEXT NOT NULL DEFAULT '',last_step INT NOT NULL DEFAULT 0,version BIGINT NOT NULL DEFAULT 1,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`, `CREATE TABLE IF NOT EXISTS engine_artifacts(id BIGSERIAL PRIMARY KEY,goal_id TEXT NOT NULL DEFAULT '',task_id TEXT NOT NULL DEFAULT '',name TEXT NOT NULL,content_type TEXT NOT NULL DEFAULT 'text/plain',content TEXT NOT NULL DEFAULT '',checksum TEXT NOT NULL,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),UNIQUE(task_id,name))`}
 	for _, q := range queries {
 		if _, e = pool.Exec(ctx, q); e != nil {
 			pool.Close()
@@ -123,9 +144,24 @@ func initDB() error {
 		}
 	}
 	db = pool
+	rows, _ := db.Query(ctx, `SELECT id,attempt,worker,goal_id,step_order FROM tasks WHERE status='running'`)
+	if rows != nil {
+		defer rows.Close()
+		for rows.Next() {
+			var id, worker, goal string
+			var attempt, step int
+			if rows.Scan(&id, &attempt, &worker, &goal, &step) == nil {
+				_, _ = db.Exec(ctx, `UPDATE tasks SET status='queued' WHERE id=$1`, id)
+				_, _ = db.Exec(ctx, `INSERT INTO task_events(task_id,attempt,worker,status,error) VALUES($1,$2,$3,'recovered','process restarted before completion')`, id, attempt, worker)
+				_, _ = db.Exec(ctx, `UPDATE goal_checkpoints SET status='resumable',last_task_id=$1,last_step=$2,updated_at=NOW(),version=version+1 WHERE goal_id=$3`, id, step, goal)
+			}
+		}
+	}
 	return nil
 }
-func workers() []string { return []string{"llm", "http_get", "json_validate", "manual"} }
+func workers() []string {
+	return []string{"llm", "http_get", "json_validate", "manual", "artifact_save"}
+}
 func truncate(s string, n int) string {
 	r := []rune(strings.TrimSpace(s))
 	if len(r) <= n {
@@ -327,6 +363,8 @@ func planGoalHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, e.Error(), 500)
 		return
 	}
+	planBytes, _ := json.Marshal(steps)
+	saveCheckpoint(ctx, req.GoalID, req.Goal, string(planBytes), "planned", "", 0)
 	writeJSON(w, out)
 }
 
@@ -381,6 +419,11 @@ func validateOutput(worker, validator, output string, input string) error {
 }
 func runWorker(ctx context.Context, t Task, feedback string) (string, error) {
 	switch t.Worker {
+	case "artifact_save":
+		if strings.TrimSpace(t.InputJSON) == "" {
+			return "", errors.New("artifact_save requires input_json")
+		}
+		return t.InputJSON, nil
 	case "manual":
 		return "", errors.New("manual worker requires human input")
 	case "http_get":
@@ -430,8 +473,22 @@ func runWorker(ctx context.Context, t Task, feedback string) (string, error) {
 		return callGroq(ctx, "You are a worker inside a Goal Engine. Produce a concrete, reviewable result. Do not claim external actions you did not perform.", prompt, 900)
 	}
 }
+func saveArtifact(ctx context.Context, t Task, name, contentType, content string) {
+	if db == nil || strings.TrimSpace(content) == "" {
+		return
+	}
+	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(content)))
+	_, _ = db.Exec(ctx, `INSERT INTO engine_artifacts(goal_id,task_id,name,content_type,content,checksum) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(task_id,name) DO UPDATE SET content_type=EXCLUDED.content_type,content=EXCLUDED.content,checksum=EXCLUDED.checksum,updated_at=NOW()`, t.GoalID, t.ID, name, contentType, content, sum)
+}
+func saveCheckpoint(ctx context.Context, goalID, goalText, planJSON, status, taskID string, step int) {
+	if db == nil || strings.TrimSpace(goalID) == "" {
+		return
+	}
+	_, _ = db.Exec(ctx, `INSERT INTO goal_checkpoints(goal_id,goal_text,plan_json,status,last_task_id,last_step) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(goal_id) DO UPDATE SET goal_text=CASE WHEN EXCLUDED.goal_text<>'' THEN EXCLUDED.goal_text ELSE goal_checkpoints.goal_text END,plan_json=CASE WHEN EXCLUDED.plan_json<>'[]' THEN EXCLUDED.plan_json ELSE goal_checkpoints.plan_json END,status=EXCLUDED.status,last_task_id=EXCLUDED.last_task_id,last_step=EXCLUDED.last_step,version=goal_checkpoints.version+1,updated_at=NOW()`, goalID, goalText, planJSON, status, taskID, step)
+}
 func recordEvent(ctx context.Context, t Task, status, response, feedback, errText string) {
 	_, _ = db.Exec(ctx, `INSERT INTO task_events(task_id,attempt,worker,status,response,feedback,error) VALUES($1,$2,$3,$4,$5,$6,$7)`, t.ID, t.Attempts, t.Worker, status, response, feedback, errText)
+	saveCheckpoint(ctx, t.GoalID, "", "[]", status, t.ID, t.StepOrder)
 }
 func generateTaskHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -512,6 +569,7 @@ func generateTaskHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, e.Error(), 500)
 		return
 	}
+	saveArtifact(ctx, t, "task-output", "text/plain", out)
 	recordEvent(ctx, t, "awaiting_human", out, "", "")
 	writeJSON(w, t)
 }
@@ -555,6 +613,7 @@ func approveHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		t.Status = "approved"
 		t.UserFeedback = feedback
+		saveArtifact(ctx, t, "task-output", "text/plain", t.Response)
 		recordEvent(ctx, t, "approved", t.Response, feedback, "")
 		writeJSON(w, t)
 		return
@@ -582,6 +641,8 @@ func approveHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, e.Error(), 500)
 		return
 	}
+	saveArtifact(ctx, t, fmt.Sprintf("task-output-attempt-%d", t.Attempts), "text/plain", out)
+	saveArtifact(ctx, t, "task-output", "text/plain", out)
 	recordEvent(ctx, t, "awaiting_human", out, feedback, "")
 	writeJSON(w, t)
 }
@@ -612,6 +673,53 @@ func historyHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, out)
 }
+func checkpointHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet || db == nil {
+		http.Error(w, "not available", 400)
+		return
+	}
+	goal := r.URL.Query().Get("goal_id")
+	if goal == "" {
+		http.Error(w, "goal_id is required", 400)
+		return
+	}
+	ctx, c := context.WithTimeout(r.Context(), 10*time.Second)
+	defer c()
+	var x GoalCheckpoint
+	e := db.QueryRow(ctx, `SELECT goal_id,goal_text,plan_json,status,last_task_id,last_step,updated_at FROM goal_checkpoints WHERE goal_id=$1`, goal).Scan(&x.GoalID, &x.GoalText, &x.PlanJSON, &x.Status, &x.LastTaskID, &x.LastStep, &x.UpdatedAt)
+	if e != nil {
+		http.Error(w, "checkpoint not found", 404)
+		return
+	}
+	writeJSON(w, x)
+}
+func artifactHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet || db == nil {
+		http.Error(w, "not available", 400)
+		return
+	}
+	goal := r.URL.Query().Get("goal_id")
+	if goal == "" {
+		http.Error(w, "goal_id is required", 400)
+		return
+	}
+	ctx, c := context.WithTimeout(r.Context(), 10*time.Second)
+	defer c()
+	rows, e := db.Query(ctx, `SELECT id,goal_id,task_id,name,content_type,content,checksum,created_at,updated_at FROM engine_artifacts WHERE goal_id=$1 ORDER BY id ASC LIMIT 200`, goal)
+	if e != nil {
+		http.Error(w, e.Error(), 500)
+		return
+	}
+	defer rows.Close()
+	out := []Artifact{}
+	for rows.Next() {
+		var x Artifact
+		if rows.Scan(&x.ID, &x.GoalID, &x.TaskID, &x.Name, &x.ContentType, &x.Content, &x.Checksum, &x.CreatedAt, &x.UpdatedAt) == nil {
+			out = append(out, x)
+		}
+	}
+	writeJSON(w, out)
+}
 func main() {
 	if e := initDB(); e != nil {
 		log.Printf("DB warning: %v", e)
@@ -623,6 +731,8 @@ func main() {
 	http.HandleFunc("/workers", workerHandler)
 	http.HandleFunc("/tasks", taskHandler)
 	http.HandleFunc("/tasks/history", historyHandler)
+	http.HandleFunc("/goals/checkpoint", checkpointHandler)
+	http.HandleFunc("/goals/artifacts", artifactHandler)
 	http.HandleFunc("/goals/plan", planGoalHandler)
 	http.HandleFunc("/tasks/generate", generateTaskHandler)
 	http.HandleFunc("/tasks/approve", approveHandler)
