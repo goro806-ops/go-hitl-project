@@ -474,6 +474,11 @@ func generateTaskHandler(w http.ResponseWriter, r *http.Request) {
 			t.Status = "queued"
 		}
 	}
+	_, e = db.Exec(ctx, `INSERT INTO tasks(id,goal_id,step_order,depends_on,attempts,max_attempts,worker,validator,input_json,prompt,response,status,user_feedback) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'',$11,$12) ON CONFLICT(id) DO NOTHING`, t.ID, t.GoalID, t.StepOrder, t.DependsOn, t.Attempts, t.MaxAttempts, t.Worker, t.Validator, t.InputJSON, t.Prompt, t.Status, t.UserFeedback)
+	if e != nil {
+		http.Error(w, e.Error(), 500)
+		return
+	}
 	if t.DependsOn != "" {
 		var dep string
 		if e = db.QueryRow(ctx, `SELECT status FROM tasks WHERE id=$1`, t.DependsOn).Scan(&dep); e != nil || dep != "approved" {
