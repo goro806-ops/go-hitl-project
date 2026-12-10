@@ -313,6 +313,9 @@ func planGoalHandler(w http.ResponseWriter, r *http.Request) {
 		if prompt == "" {
 			prompt = strings.TrimSpace(s.Title)
 		}
+		if strings.HasPrefix(strings.TrimSpace(s.Validator), "required_keys:") && worker == "llm" {
+			prompt += "\nReturn only a valid JSON object containing the required keys from the validator."
+		}
 		_, e = tx.Exec(ctx, `INSERT INTO tasks(id,goal_id,step_order,depends_on,attempts,max_attempts,worker,validator,input_json,prompt,response,status,user_feedback) VALUES($1,$2,$3,$4,1,$5,$6,$7,'',$8,'','queued','') ON CONFLICT(id) DO UPDATE SET goal_id=EXCLUDED.goal_id,step_order=EXCLUDED.step_order,depends_on=EXCLUDED.depends_on,attempts=1,max_attempts=EXCLUDED.max_attempts,worker=EXCLUDED.worker,validator=EXCLUDED.validator,prompt=EXCLUDED.prompt,input_json='',response='',status='queued',user_feedback=''`, id, req.GoalID, i+1, dep, attempts, worker, strings.TrimSpace(s.Validator), prompt)
 		if e != nil {
 			http.Error(w, e.Error(), 500)
@@ -327,6 +330,27 @@ func planGoalHandler(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, out)
 }
 
+func requiredKeys(validator string) []string {
+	keys := strings.TrimSpace(strings.TrimPrefix(validator, "required_keys:"))
+	if keys == "" {
+		return nil
+	}
+	var parsed []string
+	if json.Unmarshal([]byte(keys), &parsed) == nil {
+		return parsed
+	}
+	keys = strings.Trim(keys, "[]")
+	parts := strings.Split(keys, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.Trim(strings.TrimSpace(part), "\\\"'")
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
 func validateOutput(worker, validator, output string, input string) error {
 	if strings.TrimSpace(output) == "" {
 		return errors.New("worker returned empty output")
@@ -339,17 +363,17 @@ func validateOutput(worker, validator, output string, input string) error {
 		if json.Unmarshal([]byte(output), &v) != nil {
 			return errors.New("output is not valid JSON")
 		}
-		keys := strings.TrimPrefix(validator, "required_keys:")
-		if keys == "" {
+		keys := requiredKeys(validator)
+		if len(keys) == 0 {
 			return nil
 		}
 		obj, ok := v.(map[string]any)
 		if !ok {
 			return errors.New("output must be a JSON object")
 		}
-		for _, k := range strings.Split(keys, ",") {
-			if _, ok := obj[strings.TrimSpace(k)]; !ok {
-				return fmt.Errorf("missing required key: %s", strings.TrimSpace(k))
+		for _, k := range keys {
+			if _, ok := obj[k]; !ok {
+				return fmt.Errorf("missing required key: %s", k)
 			}
 		}
 	}
@@ -385,7 +409,15 @@ func runWorker(ctx context.Context, t Task, feedback string) (string, error) {
 		}
 		return string(b), nil
 	case "json_validate":
-		return t.InputJSON, nil
+		if strings.TrimSpace(t.InputJSON) != "" {
+			return t.InputJSON, nil
+		}
+		var previous string
+		err := db.QueryRow(ctx, `SELECT response FROM tasks WHERE goal_id=$1 AND step_order<$2 AND status='approved' ORDER BY step_order DESC LIMIT 1`, t.GoalID, t.StepOrder).Scan(&previous)
+		if err != nil {
+			return "", errors.New("json_validate requires input_json or an approved predecessor output")
+		}
+		return previous, nil
 	default:
 		prior := buildContext(ctx, t.GoalID, t.StepOrder)
 		prompt := t.Prompt
