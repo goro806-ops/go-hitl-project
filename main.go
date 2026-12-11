@@ -693,6 +693,41 @@ func checkpointHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, x)
 }
+func saveArtifactHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || db == nil {
+		http.Error(w, "not available", 400)
+		return
+	}
+	var req struct {
+		GoalID      string `json:"goal_id"`
+		TaskID      string `json:"task_id"`
+		Name        string `json:"name"`
+		ContentType string `json:"content_type"`
+		Content     string `json:"content"`
+	}
+	if json.NewDecoder(io.LimitReader(r.Body, 1100000)).Decode(&req) != nil || strings.TrimSpace(req.GoalID) == "" || strings.TrimSpace(req.TaskID) == "" || strings.TrimSpace(req.Name) == "" || req.Content == "" {
+		http.Error(w, "goal_id, task_id, name, and content are required", 400)
+		return
+	}
+	if len([]byte(req.Content)) > 1000000 {
+		http.Error(w, "artifact content exceeds 1 MB", 413)
+		return
+	}
+	if req.ContentType == "" {
+		req.ContentType = "text/plain"
+	}
+	ctx, c := context.WithTimeout(r.Context(), 10*time.Second)
+	defer c()
+	t := Task{ID: req.TaskID, GoalID: req.GoalID}
+	saveArtifact(ctx, t, req.Name, req.ContentType, req.Content)
+	var out Artifact
+	e := db.QueryRow(ctx, `SELECT id,goal_id,task_id,name,content_type,content,checksum,created_at,updated_at FROM engine_artifacts WHERE goal_id=$1 AND task_id=$2 AND name=$3`, req.GoalID, req.TaskID, req.Name).Scan(&out.ID, &out.GoalID, &out.TaskID, &out.Name, &out.ContentType, &out.Content, &out.Checksum, &out.CreatedAt, &out.UpdatedAt)
+	if e != nil {
+		http.Error(w, e.Error(), 500)
+		return
+	}
+	writeJSON(w, out)
+}
 func artifactHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet || db == nil {
 		http.Error(w, "not available", 400)
@@ -733,6 +768,7 @@ func main() {
 	http.HandleFunc("/tasks/history", historyHandler)
 	http.HandleFunc("/goals/checkpoint", checkpointHandler)
 	http.HandleFunc("/goals/artifacts", artifactHandler)
+	http.HandleFunc("/artifacts/save", saveArtifactHandler)
 	http.HandleFunc("/goals/plan", planGoalHandler)
 	http.HandleFunc("/tasks/generate", generateTaskHandler)
 	http.HandleFunc("/tasks/approve", approveHandler)
