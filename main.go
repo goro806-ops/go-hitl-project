@@ -755,6 +755,52 @@ func artifactHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, out)
 }
+func goalStateHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet || db == nil {
+		http.Error(w, "not available", 400)
+		return
+	}
+	goal := r.URL.Query().Get("goal_id")
+	if goal == "" {
+		http.Error(w, "goal_id is required", 400)
+		return
+	}
+	ctx, c := context.WithTimeout(r.Context(), 10*time.Second)
+	defer c()
+	var checkpoint GoalCheckpoint
+	e := db.QueryRow(ctx, `SELECT goal_id,goal_text,plan_json,status,last_task_id,last_step,updated_at FROM goal_checkpoints WHERE goal_id=$1`, goal).Scan(&checkpoint.GoalID, &checkpoint.GoalText, &checkpoint.PlanJSON, &checkpoint.Status, &checkpoint.LastTaskID, &checkpoint.LastStep, &checkpoint.UpdatedAt)
+	if e != nil {
+		http.Error(w, "goal state not found", 404)
+		return
+	}
+	rows, e := db.Query(ctx, `SELECT id,goal_id,step_order,depends_on,attempts,max_attempts,worker,validator,input_json,prompt,response,status,user_feedback FROM tasks WHERE goal_id=$1 ORDER BY step_order ASC,id ASC LIMIT 200`, goal)
+	if e != nil {
+		http.Error(w, e.Error(), 500)
+		return
+	}
+	defer rows.Close()
+	tasks := []Task{}
+	for rows.Next() {
+		var t Task
+		if rows.Scan(&t.ID, &t.GoalID, &t.StepOrder, &t.DependsOn, &t.Attempts, &t.MaxAttempts, &t.Worker, &t.Validator, &t.InputJSON, &t.Prompt, &t.Response, &t.Status, &t.UserFeedback) == nil {
+			tasks = append(tasks, t)
+		}
+	}
+	artifactRows, e := db.Query(ctx, `SELECT id,goal_id,task_id,name,content_type,content,checksum,created_at,updated_at FROM engine_artifacts WHERE goal_id=$1 ORDER BY id ASC LIMIT 200`, goal)
+	if e != nil {
+		http.Error(w, e.Error(), 500)
+		return
+	}
+	defer artifactRows.Close()
+	artifacts := []Artifact{}
+	for artifactRows.Next() {
+		var a Artifact
+		if artifactRows.Scan(&a.ID, &a.GoalID, &a.TaskID, &a.Name, &a.ContentType, &a.Content, &a.Checksum, &a.CreatedAt, &a.UpdatedAt) == nil {
+			artifacts = append(artifacts, a)
+		}
+	}
+	writeJSON(w, map[string]any{"checkpoint": checkpoint, "tasks": tasks, "artifacts": artifacts})
+}
 func main() {
 	if e := initDB(); e != nil {
 		log.Printf("DB warning: %v", e)
@@ -768,6 +814,7 @@ func main() {
 	http.HandleFunc("/tasks/history", historyHandler)
 	http.HandleFunc("/goals/checkpoint", checkpointHandler)
 	http.HandleFunc("/goals/artifacts", artifactHandler)
+	http.HandleFunc("/goals/state", goalStateHandler)
 	http.HandleFunc("/artifacts/save", saveArtifactHandler)
 	http.HandleFunc("/goals/plan", planGoalHandler)
 	http.HandleFunc("/tasks/generate", generateTaskHandler)
