@@ -3,12 +3,18 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
@@ -65,6 +71,31 @@ type Artifact struct {
 	Checksum    string    `json:"checksum"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
+}
+type BinaryArtifact struct {
+	Artifact
+	DriveFileID     string     `json:"drive_file_id,omitempty"`
+	DriveRevisionID string     `json:"drive_revision_id,omitempty"`
+	DriveParentID   string     `json:"drive_parent_id,omitempty"`
+	ByteSize        int64      `json:"byte_size"`
+	MimeType        string     `json:"mime_type"`
+	UploadStatus    string     `json:"upload_status"`
+	DriveUpdatedAt  *time.Time `json:"drive_updated_at,omitempty"`
+}
+type serviceAccountCredentials struct {
+	ClientEmail string `json:"client_email"`
+	PrivateKey  string `json:"private_key"`
+	TokenURI    string `json:"token_uri"`
+}
+type driveClient struct {
+	credentials serviceAccountCredentials
+	folderID    string
+}
+type driveFile struct {
+	ID           string    `json:"id"`
+	HeadRevision string    `json:"headRevisionId"`
+	Version      string    `json:"version"`
+	UpdatedTime  time.Time `json:"updatedTime"`
 }
 type StatusResponse struct {
 	Status  string   `json:"status"`
@@ -136,7 +167,7 @@ func initDB() error {
 		pool.Close()
 		return e
 	}
-	queries := []string{`CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,goal_id TEXT NOT NULL DEFAULT '',step_order INT NOT NULL DEFAULT 1,depends_on TEXT NOT NULL DEFAULT '',attempts INT NOT NULL DEFAULT 1,max_attempts INT NOT NULL DEFAULT 3,worker TEXT NOT NULL DEFAULT 'llm',validator TEXT NOT NULL DEFAULT '',input_json TEXT NOT NULL DEFAULT '',prompt TEXT NOT NULL,response TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'queued',user_feedback TEXT NOT NULL DEFAULT '')`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS depends_on TEXT NOT NULL DEFAULT ''`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 1`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS max_attempts INT NOT NULL DEFAULT 3`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS worker TEXT NOT NULL DEFAULT 'llm'`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS validator TEXT NOT NULL DEFAULT ''`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS input_json TEXT NOT NULL DEFAULT ''`, `CREATE TABLE IF NOT EXISTS task_events(id BIGSERIAL PRIMARY KEY,task_id TEXT NOT NULL,attempt INT NOT NULL,worker TEXT NOT NULL DEFAULT 'llm',status TEXT NOT NULL,response TEXT NOT NULL DEFAULT '',feedback TEXT NOT NULL DEFAULT '',error TEXT NOT NULL DEFAULT '',created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`, `CREATE TABLE IF NOT EXISTS goal_checkpoints(goal_id TEXT PRIMARY KEY,goal_text TEXT NOT NULL DEFAULT '',plan_json TEXT NOT NULL DEFAULT '[]',status TEXT NOT NULL DEFAULT 'planned',last_task_id TEXT NOT NULL DEFAULT '',last_step INT NOT NULL DEFAULT 0,version BIGINT NOT NULL DEFAULT 1,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`, `CREATE TABLE IF NOT EXISTS engine_artifacts(id BIGSERIAL PRIMARY KEY,goal_id TEXT NOT NULL DEFAULT '',task_id TEXT NOT NULL DEFAULT '',name TEXT NOT NULL,content_type TEXT NOT NULL DEFAULT 'text/plain',content TEXT NOT NULL DEFAULT '',checksum TEXT NOT NULL,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),UNIQUE(task_id,name))`}
+	queries := []string{`CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,goal_id TEXT NOT NULL DEFAULT '',step_order INT NOT NULL DEFAULT 1,depends_on TEXT NOT NULL DEFAULT '',attempts INT NOT NULL DEFAULT 1,max_attempts INT NOT NULL DEFAULT 3,worker TEXT NOT NULL DEFAULT 'llm',validator TEXT NOT NULL DEFAULT '',input_json TEXT NOT NULL DEFAULT '',prompt TEXT NOT NULL,response TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'queued',user_feedback TEXT NOT NULL DEFAULT '')`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS depends_on TEXT NOT NULL DEFAULT ''`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 1`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS max_attempts INT NOT NULL DEFAULT 3`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS worker TEXT NOT NULL DEFAULT 'llm'`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS validator TEXT NOT NULL DEFAULT ''`, `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS input_json TEXT NOT NULL DEFAULT ''`, `CREATE TABLE IF NOT EXISTS task_events(id BIGSERIAL PRIMARY KEY,task_id TEXT NOT NULL,attempt INT NOT NULL,worker TEXT NOT NULL DEFAULT 'llm',status TEXT NOT NULL,response TEXT NOT NULL DEFAULT '',feedback TEXT NOT NULL DEFAULT '',error TEXT NOT NULL DEFAULT '',created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`, `CREATE TABLE IF NOT EXISTS goal_checkpoints(goal_id TEXT PRIMARY KEY,goal_text TEXT NOT NULL DEFAULT '',plan_json TEXT NOT NULL DEFAULT '[]',status TEXT NOT NULL DEFAULT 'planned',last_task_id TEXT NOT NULL DEFAULT '',last_step INT NOT NULL DEFAULT 0,version BIGINT NOT NULL DEFAULT 1,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`, `CREATE TABLE IF NOT EXISTS engine_artifacts(id BIGSERIAL PRIMARY KEY,goal_id TEXT NOT NULL DEFAULT '',task_id TEXT NOT NULL DEFAULT '',name TEXT NOT NULL,content_type TEXT NOT NULL DEFAULT 'text/plain',content TEXT NOT NULL DEFAULT '',checksum TEXT NOT NULL,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),UNIQUE(task_id,name))`, `ALTER TABLE engine_artifacts ADD COLUMN IF NOT EXISTS drive_file_id TEXT NOT NULL DEFAULT ''`, `ALTER TABLE engine_artifacts ADD COLUMN IF NOT EXISTS drive_revision_id TEXT NOT NULL DEFAULT ''`, `ALTER TABLE engine_artifacts ADD COLUMN IF NOT EXISTS drive_parent_id TEXT NOT NULL DEFAULT ''`, `ALTER TABLE engine_artifacts ADD COLUMN IF NOT EXISTS byte_size BIGINT NOT NULL DEFAULT 0`, `ALTER TABLE engine_artifacts ADD COLUMN IF NOT EXISTS mime_type TEXT NOT NULL DEFAULT ''`, `ALTER TABLE engine_artifacts ADD COLUMN IF NOT EXISTS upload_status TEXT NOT NULL DEFAULT ''`, `ALTER TABLE engine_artifacts ADD COLUMN IF NOT EXISTS drive_updated_at TIMESTAMPTZ`}
 	for _, q := range queries {
 		if _, e = pool.Exec(ctx, q); e != nil {
 			pool.Close()
@@ -172,6 +203,138 @@ func truncate(s string, n int) string {
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(v)
+}
+func newDriveClient() (*driveClient, error) {
+	raw, folder := strings.TrimSpace(os.Getenv("GOOGLE_SERVICE_ACCOUNT_JSON")), strings.TrimSpace(os.Getenv("GOOGLE_DRIVE_FOLDER_ID"))
+	if raw == "" || folder == "" {
+		return nil, errors.New("Google Drive credentials are not configured")
+	}
+	var credentials serviceAccountCredentials
+	if json.Unmarshal([]byte(raw), &credentials) != nil || credentials.ClientEmail == "" || credentials.PrivateKey == "" {
+		return nil, errors.New("GOOGLE_SERVICE_ACCOUNT_JSON is invalid")
+	}
+	if credentials.TokenURI == "" {
+		credentials.TokenURI = "https://oauth2.googleapis.com/token"
+	}
+	return &driveClient{credentials: credentials, folderID: folder}, nil
+}
+func (d *driveClient) accessToken(ctx context.Context) (string, error) {
+	block, _ := pem.Decode([]byte(d.credentials.PrivateKey))
+	if block == nil {
+		return "", errors.New("service account private key is not PEM")
+	}
+	key, e := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if e != nil {
+		var pk *rsa.PrivateKey
+		pk, e = x509.ParsePKCS1PrivateKey(block.Bytes)
+		key = pk
+	}
+	rsaKey, ok := key.(*rsa.PrivateKey)
+	if e != nil || !ok {
+		return "", errors.New("service account private key is not RSA")
+	}
+	now := time.Now()
+	header, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT"})
+	claims, _ := json.Marshal(map[string]any{"iss": d.credentials.ClientEmail, "scope": "https://www.googleapis.com/auth/drive", "aud": d.credentials.TokenURI, "iat": now.Unix(), "exp": now.Add(time.Hour).Unix()})
+	unsigned := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(claims)
+	signature, e := rsa.SignPKCS1v15(nil, rsaKey, crypto.SHA256, sha256Bytes([]byte(unsigned)))
+	if e != nil {
+		return "", e
+	}
+	assertion := unsigned + "." + base64.RawURLEncoding.EncodeToString(signature)
+	form := url.Values{"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"}, "assertion": {assertion}}
+	req, e := http.NewRequestWithContext(ctx, http.MethodPost, d.credentials.TokenURI, strings.NewReader(form.Encode()))
+	if e != nil {
+		return "", e
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, e := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+	if e != nil {
+		return "", e
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1000))
+		return "", fmt.Errorf("Google token request failed (%d): %s", resp.StatusCode, truncate(string(body), 500))
+	}
+	var token struct {
+		AccessToken string `json:"access_token"`
+	}
+	if e = json.NewDecoder(resp.Body).Decode(&token); e != nil || token.AccessToken == "" {
+		return "", errors.New("Google token response did not include access_token")
+	}
+	return token.AccessToken, nil
+}
+
+func sha256Bytes(b []byte) []byte { sum := sha256.Sum256(b); return sum[:] }
+
+func (d *driveClient) upload(ctx context.Context, name, contentType string, content []byte) (driveFile, error) {
+	token, e := d.accessToken(ctx)
+	if e != nil {
+		return driveFile{}, e
+	}
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	metadata := map[string]any{"name": name, "mimeType": contentType, "parents": []string{d.folderID}}
+	part, e := writer.CreatePart(map[string][]string{"Content-Type": {"application/json; charset=UTF-8"}})
+	if e != nil {
+		return driveFile{}, e
+	}
+	metadataBytes, _ := json.Marshal(metadata)
+	if _, e = part.Write(metadataBytes); e != nil {
+		return driveFile{}, e
+	}
+	part, e = writer.CreatePart(map[string][]string{"Content-Type": {contentType}})
+	if e != nil {
+		return driveFile{}, e
+	}
+	if _, e = part.Write(content); e != nil {
+		return driveFile{}, e
+	}
+	if e = writer.Close(); e != nil {
+		return driveFile{}, e
+	}
+	req, e := http.NewRequestWithContext(ctx, http.MethodPost, "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,headRevisionId,version,updatedTime", &body)
+	if e != nil {
+		return driveFile{}, e
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	resp, e := (&http.Client{Timeout: 60 * time.Second}).Do(req)
+	if e != nil {
+		return driveFile{}, e
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1000))
+		return driveFile{}, fmt.Errorf("Google Drive upload failed (%d): %s", resp.StatusCode, truncate(string(errBody), 500))
+	}
+	var file driveFile
+	if e = json.NewDecoder(resp.Body).Decode(&file); e != nil || file.ID == "" {
+		return driveFile{}, errors.New("Google Drive upload returned no file ID")
+	}
+	return file, nil
+}
+func (d *driveClient) download(ctx context.Context, fileID string) (*http.Response, error) {
+	token, e := d.accessToken(ctx)
+	if e != nil {
+		return nil, e
+	}
+	req, e := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.googleapis.com/drive/v3/files/"+url.PathEscape(fileID)+"?alt=media", nil)
+	if e != nil {
+		return nil, e
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, e := (&http.Client{Timeout: 60 * time.Second}).Do(req)
+	if e != nil {
+		return nil, e
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 500))
+		return nil, fmt.Errorf("Google Drive download failed (%d): %s", resp.StatusCode, truncate(string(body), 300))
+	}
+	return resp, nil
 }
 func callGroq(ctx context.Context, system, user string, max int) (string, error) {
 	key := os.Getenv("GROQ_API_KEY")
@@ -728,6 +891,120 @@ func saveArtifactHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, out)
 }
+func saveBinaryArtifactHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || db == nil {
+		http.Error(w, "not available", 400)
+		return
+	}
+	const maxArtifactSize = 25 * 1024 * 1024
+	r.Body = http.MaxBytesReader(w, r.Body, maxArtifactSize+1)
+	if e := r.ParseMultipartForm(1 << 20); e != nil {
+		http.Error(w, "invalid multipart form or artifact exceeds 25 MB", 413)
+		return
+	}
+	goalID, taskID, name := strings.TrimSpace(r.FormValue("goal_id")), strings.TrimSpace(r.FormValue("task_id")), strings.TrimSpace(r.FormValue("name"))
+	if goalID == "" || taskID == "" || name == "" {
+		http.Error(w, "goal_id, task_id, and name are required", 400)
+		return
+	}
+	file, header, e := r.FormFile("file")
+	if e != nil {
+		http.Error(w, "file is required", 400)
+		return
+	}
+	defer file.Close()
+	content, e := io.ReadAll(io.LimitReader(file, maxArtifactSize+1))
+	if e != nil {
+		http.Error(w, e.Error(), 400)
+		return
+	}
+	if int64(len(content)) > maxArtifactSize {
+		http.Error(w, "artifact exceeds 25 MB", 413)
+		return
+	}
+	checksum := fmt.Sprintf("%x", sha256.Sum256(content))
+	contentType := strings.TrimSpace(r.FormValue("content_type"))
+	if contentType == "" {
+		contentType = header.Header.Get("Content-Type")
+	}
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	ctx, c := context.WithTimeout(r.Context(), 90*time.Second)
+	defer c()
+	var existing BinaryArtifact
+	e = db.QueryRow(ctx, `SELECT id,goal_id,task_id,name,content_type,content,checksum,created_at,updated_at,drive_file_id,drive_revision_id,drive_parent_id,byte_size,mime_type,upload_status,drive_updated_at FROM engine_artifacts WHERE task_id=$1 AND name=$2`, taskID, name).Scan(&existing.ID, &existing.GoalID, &existing.TaskID, &existing.Name, &existing.ContentType, &existing.Content, &existing.Checksum, &existing.CreatedAt, &existing.UpdatedAt, &existing.DriveFileID, &existing.DriveRevisionID, &existing.DriveParentID, &existing.ByteSize, &existing.MimeType, &existing.UploadStatus, &existing.DriveUpdatedAt)
+	if e == nil && existing.Checksum == checksum && existing.DriveFileID != "" {
+		writeJSON(w, existing)
+		return
+	}
+	drive, e := newDriveClient()
+	if e != nil {
+		http.Error(w, e.Error(), 503)
+		return
+	}
+	uploaded, e := drive.upload(ctx, name, contentType, content)
+	if e != nil {
+		_, _ = db.Exec(ctx, `INSERT INTO engine_artifacts(goal_id,task_id,name,content_type,content,checksum,byte_size,mime_type,upload_status) VALUES($1,$2,$3,$4,'',$5,$6,$4,'failed') ON CONFLICT(task_id,name) DO UPDATE SET content_type=EXCLUDED.content_type,checksum=EXCLUDED.checksum,byte_size=EXCLUDED.byte_size,mime_type=EXCLUDED.mime_type,upload_status='failed',updated_at=NOW()`, goalID, taskID, name, contentType, checksum, len(content))
+		http.Error(w, e.Error(), 502)
+		return
+	}
+	revision := uploaded.HeadRevision
+	if revision == "" {
+		revision = uploaded.Version
+	}
+	_, e = db.Exec(ctx, `INSERT INTO engine_artifacts(goal_id,task_id,name,content_type,content,checksum,drive_file_id,drive_revision_id,drive_parent_id,byte_size,mime_type,upload_status,drive_updated_at) VALUES($1,$2,$3,$4,'',$5,$6,$7,$8,$9,$4,'uploaded',$10) ON CONFLICT(task_id,name) DO UPDATE SET goal_id=EXCLUDED.goal_id,content_type=EXCLUDED.content_type,content='',checksum=EXCLUDED.checksum,drive_file_id=EXCLUDED.drive_file_id,drive_revision_id=EXCLUDED.drive_revision_id,drive_parent_id=EXCLUDED.drive_parent_id,byte_size=EXCLUDED.byte_size,mime_type=EXCLUDED.mime_type,upload_status='uploaded',drive_updated_at=EXCLUDED.drive_updated_at,updated_at=NOW()`, goalID, taskID, name, contentType, checksum, uploaded.ID, revision, drive.folderID, len(content), uploaded.UpdatedTime)
+	if e != nil {
+		http.Error(w, e.Error(), 500)
+		return
+	}
+	e = db.QueryRow(ctx, `SELECT id,goal_id,task_id,name,content_type,content,checksum,created_at,updated_at,drive_file_id,drive_revision_id,drive_parent_id,byte_size,mime_type,upload_status,drive_updated_at FROM engine_artifacts WHERE task_id=$1 AND name=$2`, taskID, name).Scan(&existing.ID, &existing.GoalID, &existing.TaskID, &existing.Name, &existing.ContentType, &existing.Content, &existing.Checksum, &existing.CreatedAt, &existing.UpdatedAt, &existing.DriveFileID, &existing.DriveRevisionID, &existing.DriveParentID, &existing.ByteSize, &existing.MimeType, &existing.UploadStatus, &existing.DriveUpdatedAt)
+	if e != nil {
+		http.Error(w, e.Error(), 500)
+		return
+	}
+	writeJSON(w, existing)
+}
+func downloadArtifactHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet || db == nil {
+		http.Error(w, "not available", 400)
+		return
+	}
+	goalID, taskID, name := r.URL.Query().Get("goal_id"), r.URL.Query().Get("task_id"), r.URL.Query().Get("name")
+	if goalID == "" || taskID == "" || name == "" {
+		http.Error(w, "goal_id, task_id, and name are required", 400)
+		return
+	}
+	ctx, c := context.WithTimeout(r.Context(), 90*time.Second)
+	defer c()
+	var fileID, contentType, content string
+	e := db.QueryRow(ctx, `SELECT drive_file_id,COALESCE(NULLIF(mime_type,''),content_type),content FROM engine_artifacts WHERE goal_id=$1 AND task_id=$2 AND name=$3`, goalID, taskID, name).Scan(&fileID, &contentType, &content)
+	if e != nil {
+		http.Error(w, "artifact not found", 404)
+		return
+	}
+	if fileID == "" {
+		w.Header().Set("Content-Type", contentType)
+		_, _ = io.WriteString(w, content)
+		return
+	}
+	drive, e := newDriveClient()
+	if e != nil {
+		http.Error(w, e.Error(), 503)
+		return
+	}
+	resp, e := drive.download(ctx, fileID)
+	if e != nil {
+		http.Error(w, e.Error(), 502)
+		return
+	}
+	defer resp.Body.Close()
+	if contentType == "" {
+		contentType = resp.Header.Get("Content-Type")
+	}
+	w.Header().Set("Content-Type", contentType)
+	_, _ = io.Copy(w, resp.Body)
+}
 func artifactHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet || db == nil {
 		http.Error(w, "not available", 400)
@@ -816,6 +1093,8 @@ func main() {
 	http.HandleFunc("/goals/artifacts", artifactHandler)
 	http.HandleFunc("/goals/state", goalStateHandler)
 	http.HandleFunc("/artifacts/save", saveArtifactHandler)
+	http.HandleFunc("/artifacts/save-binary", saveBinaryArtifactHandler)
+	http.HandleFunc("/artifacts/download", downloadArtifactHandler)
 	http.HandleFunc("/goals/plan", planGoalHandler)
 	http.HandleFunc("/tasks/generate", generateTaskHandler)
 	http.HandleFunc("/tasks/approve", approveHandler)
